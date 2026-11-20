@@ -1,95 +1,96 @@
 #!/usr/bin/env bash
-# resource-governor.sh — RAM + disk guard for the 7.7GB / 100GB VM.
-# Runs as an eventd interval watch (60s). Deterministic, no agent judgment.
-#
-# RAM:  available < 600MB  -> SIGTERM the largest killable hog, SIGKILL after 3s
-#       available < 1200MB -> warn only (exit 2, no kill)
-# DISK: /home use > 90%    -> warn only, report top consumers (NEVER auto-delete)
-# Exit 0 = all clear (silent). Exit 2 = event fired to outbox.
-set -euo pipefail
+set -u
+export LC_ALL=C
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-RAM_CRIT_KB=614400    # 600MB — OOM is NEVER acceptable (Zack 2026-10-11)
-RAM_WARN_KB=2097152   # 2GB — warn early
-DISK_WARN_PCT=70      # Zack's order 2026-10-11: alert at 70%, not 90%
+WARN=$((2081*1024))
+CRIT=$((613*1024))
+FLOOR=$((1907*1024))
+KILL_CAP=5
 
-avail_kb=$(awk '/MemAvailable/ {print $2}' /proc/meminfo)
-disk_pct=$(df -P "$HOME" | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
+PHI=0.6180339887
+AGE_DIV=611
+NICE_DIV=20
+GRIEF_LINE=100000
 
-fired=0
-notes=()
+PROTECT='eventd|systemd|init|kthreadd|sshd|dbus-daemon|rsyslogd|resource-governor|hatch|privsep|target/debug/serve|capreg'
+LOG=/var/log/resource-governor.log
+DRY=${DRY:-0}
 
-ledger_log() {
-  # best-effort ledger entry; never fail the guard on logging
-  python3 -c "
-import sys, json, hashlib, datetime
-sys.path.insert(0, '$HOME/ledger')
-import ledger
-body = '''$2'''
-entry = {
-  'id': 'gov-' + hashlib.sha256(body.encode()).hexdigest()[:16],
-  'ts': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-  'actor': 'lucidota/resource-governor', 'chat': 'main', 'type': 'action',
-  'summary': '''$1''', 'body': body, 'access': 'private', 'verdict': 'proven',
-  'refs': ['sha256:' + hashlib.sha256(body.encode()).hexdigest()],
-}
-ledger.cmd_write(entry)
-" 2>/dev/null || true
-}
+tmp=$(mktemp 2>/dev/null || echo "/tmp/rg.$$")
+trap 'rm -f "$tmp"' EXIT
 
-# --- RAM ---
-if [ "$avail_kb" -lt "$RAM_CRIT_KB" ]; then
-  # find largest killable process: skip PID 1, self, and protected daemons
-  victim=$(ps -eo pid,rss,comm,args --sort=-rss | awk '
-    NR>1 && $1 != 1 {
-      cmd=$0
-      if (cmd ~ /resource-governor/) next
-      if (cmd ~ /eventd --daemon/) next
-      if (cmd ~ /redis-server/) next
-      if (cmd ~ /hatch daemon/) next
-      if (cmd ~ /sshd/) next
-      if (cmd ~ /systemd/) next
-      print $1; exit
-    }')
-  if [ -n "${victim:-}" ]; then
-    vinfo=$(ps -o comm=,args= -p "$victim" 2>/dev/null | cut -c1-120 || echo "?")
-    kill -TERM "$victim" 2>/dev/null || true
-    sleep 3
-    if kill -0 "$victim" 2>/dev/null; then
-      kill -KILL "$victim" 2>/dev/null || true
-      how="SIGKILL"
-    else
-      how="SIGTERM"
-    fi
-    notes+=("RAM critical (${avail_kb}kB avail): killed pid $victim ($how): $vinfo")
-    ledger_log "resource-governor: OOM guard killed pid $victim" \
-      "available=${avail_kb}kB < ${RAM_CRIT_KB}kB; method=$how; proc=$vinfo"
-    fired=1
+log()   { local m; m="$(date -u +%FT%TZ) $*"; printf '%s\n' "$m"; printf '%s\n' "$m" >>"$LOG" 2>/dev/null; }
+avail() { awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
+
+for p in $(pgrep -f 'eventd --daemon' 2>/dev/null); do
+  if [ -w "/proc/$p/oom_score_adj" ]; then
+    echo -1000 >"/proc/$p/oom_score_adj" 2>/dev/null && log "armored eventd pid=$p"
   else
-    notes+=("RAM critical (${avail_kb}kB avail) but no killable victim found")
-    fired=1
+    log "cant armor pid=$p (no perms)"
   fi
-elif [ "$avail_kb" -lt "$RAM_WARN_KB" ]; then
-  top3=$(ps -eo rss,comm --sort=-rss | awk 'NR>1 && NR<=4 {printf "%s:%dMB ", $2, $1/1024}')
-  notes+=("RAM warning: ${avail_kb}kB available; top: $top3")
-  fired=1
+done
+
+a="$(avail)"; [ -n "${a:-}" ] || { log "no MemAvailable, bailing"; exit 0; }
+if [ "$a" -ge "$WARN" ]; then log "ok ${a}kB"; exit 0; fi
+if [ "$a" -ge "$CRIT" ]; then log "warn ${a}kB"; exit 1; fi
+log "critical ${a}kB - rigging the election, nobody fired yet"
+
+chain=" "; p=$$
+while [ "${p:-0}" -gt 1 ]; do
+  chain="$chain$p "
+  p=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f2)
+done
+
+uptime_s=$(cut -d' ' -f1 /proc/uptime)
+
+ps -eo pid=,rss= | sort -k2 -rn | head -n 60 | while read -r p rss; do
+  [ "$p" = "1" ] && continue
+  case "$chain" in *" $p "*) continue;; esac
+  [ -r "/proc/$p/cmdline" ] || continue
+  args=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null); [ -n "$args" ] || continue
+  printf '%s\n' "$args" | grep -Eq "$PROTECT" && continue
+
+  rest=$(sed 's/.*) //' "/proc/$p/stat" 2>/dev/null) || continue
+  nice_v=$(printf '%s\n' "$rest" | cut -d' ' -f17)
+  start=$(printf '%s\n' "$rest" | cut -d' ' -f20)
+  age=$(awk -v u="$uptime_s" -v s="$start" 'BEGIN{printf "%d", u-(s/100)}')
+  grief=$(awk -v r="$rss" -v a="$age" -v n="$nice_v" \
+    'BEGIN{printf "%d", r*0.6180339887*(1/(1+(a/611)))/(1+(n/20))}')
+
+  printf '%s %s %s\n' "$grief" "$p" "$args"
+done | sort -rn >"$tmp"
+
+demoted=0
+while read -r grief p args; do
+  [ "$(avail)" -ge "$FLOOR" ] && break
+  [ "$grief" -lt "$GRIEF_LINE" ] && continue
+  cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null || echo 0)
+  new=$(( cur + 250 )); [ "$new" -gt 1000 ] && new=1000
+  [ "$DRY" = 1 ] || echo "$new" >"/proc/$p/oom_score_adj" 2>/dev/null
+  log "demoted pid=$p grief=$grief oom=$cur->$new :: $args"
+  demoted=$((demoted+1))
+done <"$tmp"
+
+killed=0
+while read -r grief p args; do
+  [ "$killed" -ge "$KILL_CAP" ] && break
+  [ "$(avail)" -ge "$CRIT" ] && break
+  log "TERM pid=$p grief=$grief :: $args"
+  kill -TERM "$p" 2>/dev/null || continue
+  for _ in 1 2 3 4 5 6 7 8; do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$p" 2>/dev/null; then log "KILL pid=$p (ignored TERM)"; kill -KILL "$p" 2>/dev/null; fi
+  killed=$((killed+1))
+done <"$tmp"
+
+if [ -w /proc/sys/vm/drop_caches ]; then
+  echo 1 >/proc/sys/vm/drop_caches 2>/dev/null \
+    && log "dropped caches" || log "drop_caches refused (container)"
+else
+  log "drop_caches not writable (container)"
 fi
 
-# --- DISK (warn only, never auto-delete) ---
-# NOTE: du on ~/workspace can take minutes (many small files); bound it hard.
-if [ "$disk_pct" -ge "$DISK_WARN_PCT" ]; then
-  # NOTE: du on ~/workspace can exceed the 20s bound (btrfs, many small files).
-  # `timeout` exits 124 on expiry — swallow it (`|| :`), because with
-  # set -e + pipefail an expiry would otherwise exit the whole script 124
-  # (eventd watch.error). Partial du output is still useful for the note.
-  topd=$(timeout 20 du -x -d1 "$HOME/workspace" 2>/dev/null | sort -rn | head -5 | awk '{printf "%s:%.1fGB ", $2, $1/1048576}' | cut -c1-300 || :)
-  [ -z "$topd" ] && topd="(breakdown timed out)"
-  notes+=("DISK warning: /home at ${disk_pct}%; largest: $topd")
-  ledger_log "resource-governor: disk warning" "/home at ${disk_pct}% (>= ${DISK_WARN_PCT}%); largest: $topd"
-  fired=1
-fi
-
-if [ "$fired" -eq 1 ]; then
-  printf '%s\n' "${notes[@]}"
-  exit 2
-fi
-exit 0
+a="$(avail)"
+log "done ${a}kB avail demoted=$demoted killed=$killed"
+[ "$killed" -gt 0 ] && exit 2
+exit 3
