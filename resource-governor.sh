@@ -24,10 +24,13 @@ log()   { local m; m="$(date -u +%FT%TZ) $*"; printf '%s\n' "$m"; printf '%s\n' 
 avail() { awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
 
 for p in $(pgrep -f 'eventd --daemon' 2>/dev/null); do
-  if [ -w "/proc/$p/oom_score_adj" ]; then
-    echo -1000 >"/proc/$p/oom_score_adj" 2>/dev/null && log "armored eventd pid=$p"
+  # Verify the write landed; the old form logged nothing when the write
+  # itself failed (2>/dev/null + && with no else for that path).
+  if echo -1000 >"/proc/$p/oom_score_adj" 2>/dev/null \
+     && [ "$(cat "/proc/$p/oom_score_adj" 2>/dev/null)" = "-1000" ]; then
+    log "armored eventd pid=$p"
   else
-    log "cant armor pid=$p (no perms)"
+    log "ARMOR FAILED pid=$p adj=$(cat "/proc/$p/oom_score_adj" 2>/dev/null || echo unreadable)"
   fi
 done
 
