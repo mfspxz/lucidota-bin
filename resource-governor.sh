@@ -137,6 +137,11 @@ done | sort -rn >"$tmp"
 
 demoted=0
 while read -r grief p start args; do
+  # Malformed election lines (newline-bearing cmdline splits a record):
+  # non-numeric grief/pid must never fall through the -lt test into
+  # demote/kill (night lane O row77 wire: demoted=34 phantom count).
+  case "$grief" in ''|*[!0-9]*) continue;; esac
+  case "$p" in ''|*[!0-9]*) continue;; esac
   [ "$(avail)" -ge "$FLOOR" ] && break
   [ "$grief" -lt "$GRIEF_LINE" ] && continue
   cur=$(cat "/proc/$p/oom_score_adj" 2>/dev/null || echo 0)
@@ -163,6 +168,11 @@ still_victim() {
 }
 killed=0
 while read -r grief p start args; do
+  # Malformed election lines (newline-bearing cmdline splits a record):
+  # non-numeric grief/pid must never fall through the -lt test into
+  # demote/kill (night lane O row77 wire: demoted=34 phantom count).
+  case "$grief" in ''|*[!0-9]*) continue;; esac
+  case "$p" in ''|*[!0-9]*) continue;; esac
   [ "$killed" -ge "$KILL_CAP" ] && break
   [ "$(avail)" -ge "$CRIT" ] && break
   [ "$grief" -lt "$GRIEF_LINE" ] && continue
