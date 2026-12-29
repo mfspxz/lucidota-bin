@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Deterministic alert responder: eventd outbox consumer (SOVEREIGNTY BUILD 4).
+
+No model in the loop. Consumes events.jsonl from its OWN line offset,
+routes by kind:
+  capreg.*down / watch.error mentioning capreg -> restart attempt + verify
+  consumer.lag / *.lag                          -> archival of consumed prefix
+  known informational kinds                     -> ack only
+  anything else (alert-like)                    -> Indy queue file (human)
+Offset advances only after the responder action for that line completes
+and is receipted. Malformed lines go to Indy queue, never crash the loop.
+Restart is bounded: max attempts per window, then Indy queue.
+"""
+import argparse, gzip, hashlib, json, os, subprocess, sys, time
+
+INFO_KINDS = {"rust.rebuild", "compute.snapshot", "checkpoint.refresh",
+              "corpus.diff", "geppetto.wave", "gmail.incoming"}
+ALERT_SUFFIXES = (".alert", ".error", ".down", ".failed", ".lag")
+
+def is_capreg_down(ev):
+    kind = str(ev.get("kind", ""))
+    blob = (kind + " " + str(ev.get("watch_id", "")) + " " +
+            str(ev.get("output", ""))[:500]).lower()
+    return "capreg" in blob and any(s in kind for s in (".down", ".error", ".alert", ".failed"))
+
+def is_lag(ev):
+    return str(ev.get("kind", "")).endswith(".lag") or ev.get("kind") == "consumer.lag"
+
+class Responder:
+    def __init__(self, outbox, state_dir, indy_queue, restart_cmd=None,
+                 verify_cmd=None, archive_dir=None, consumer_offsets=None,
+                 max_restarts=3, restart_window_s=3600, clock=time.time,
+                 runner=None):
+        self.outbox, self.state_dir = outbox, state_dir
+        self.indy_queue = indy_queue
+        self.restart_cmd, self.verify_cmd = restart_cmd, verify_cmd
+        self.archive_dir = archive_dir
+        self.consumer_offsets = consumer_offsets or {}  # name -> offset file (lines)
+        self.max_restarts, self.restart_window_s = max_restarts, restart_window_s
+        self.clock = clock
+        self.runner = runner or (lambda cmd: subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=120).returncode)
+        os.makedirs(state_dir, exist_ok=True)
+        self.offset_file = os.path.join(state_dir, "offset")
+        self.receipts_file = os.path.join(state_dir, "receipts.jsonl")
+        self.restarts_file = os.path.join(state_dir, "restarts.json")
+
+    # -- durable state -------------------------------------------------
+    def read_offset(self):
+        try:
+            return int(open(self.offset_file).read().strip())
+        except (OSError, ValueError):
+            return 0
+
+    def write_offset(self, n):
+        tmp = self.offset_file + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(n)); f.flush(); os.fsync(f.fileno())
+        os.replace(tmp, self.offset_file)
+
+    def receipt(self, rec):
+        rec = {"ts": self.clock(), **rec}
+        with open(self.receipts_file, "a") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+            f.flush(); os.fsync(f.fileno())
+        return rec
+
+    def to_indy(self, ev, reason):
+        os.makedirs(os.path.dirname(os.path.abspath(self.indy_queue)), exist_ok=True)
+        with open(self.indy_queue, "a") as f:
+            f.write(json.dumps({"ts": self.clock(), "reason": reason,
+                                "event": ev}, sort_keys=True) + "\n")
+            f.flush(); os.fsync(f.fileno())
+
+    # -- responders ----------------------------------------------------
+    def restart_attempts(self):
+        try:
+            hist = json.load(open(self.restarts_file))
+        except (OSError, ValueError):
+            hist = []
+        cutoff = self.clock() - self.restart_window_s
+        return [t for t in hist if t > cutoff]
+
+    def respond_capreg(self, ev):
+        hist = self.restart_attempts()
+        if len(hist) >= self.max_restarts:
+            self.to_indy(ev, "capreg-restart-budget-exhausted")
+            return {"action": "indy", "reason": "restart-budget-exhausted",
+                    "attempts_in_window": len(hist)}
+        if not self.restart_cmd:
+            self.to_indy(ev, "capreg-down-no-restart-cmd-configured")
+            return {"action": "indy", "reason": "no-restart-cmd"}
+        hist.append(self.clock())
+        with open(self.restarts_file, "w") as f:
+            json.dump(hist, f); f.flush(); os.fsync(f.fileno())
+        rc = self.runner(self.restart_cmd)
+        verified = None
+        if rc == 0 and self.verify_cmd:
+            verified = (self.runner(self.verify_cmd) == 0)
+        ok = (rc == 0 and verified is not False)
+        if not ok:
+            self.to_indy(ev, f"capreg-restart-failed rc={rc} verified={verified}")
+        return {"action": "restart", "restart_rc": rc, "verified": verified, "ok": ok}
+
+    def respond_lag(self, ev, lines):
+        """Archive prefix every registered consumer has consumed.
+        Never archives unconsumed events; no consumed prefix -> Indy."""
+        offsets = []
+        for name, path in self.consumer_offsets.items():
+            try:
+                offsets.append(int(open(path).read().strip()))
+            except (OSError, ValueError):
+                offsets.append(0)
+        own = self.read_offset()
+        prefix = min(offsets + [own]) if offsets else own
+        if prefix <= 0 or not self.archive_dir:
+            self.to_indy(ev, "consumer-lag-no-archivable-prefix")
+            return {"action": "indy", "reason": "no-archivable-prefix", "prefix": prefix}
+        os.makedirs(self.archive_dir, exist_ok=True)
+        blob = "".join(lines[:prefix]).encode()
+        digest = hashlib.sha256(blob).hexdigest()
+        seg = os.path.join(self.archive_dir, f"segment-{prefix}-{digest[:12]}.jsonl.gz")
+        if not os.path.exists(seg):
+            with gzip.open(seg, "wb") as f:
+                f.write(blob)
+        manifest = {"segment": os.path.basename(seg), "lines": prefix,
+                    "sha256": digest, "ts": self.clock()}
+        with open(os.path.join(self.archive_dir, "manifest.jsonl"), "a") as f:
+            f.write(json.dumps(manifest, sort_keys=True) + "\n")
+            f.flush(); os.fsync(f.fileno())
+        # NOTE: archival here records the segment; truncating the live
+        # outbox + translating consumer offsets stays eventd's job
+        # (consumer-acknowledged archival in eventd.toml). We never
+        # mutate the outbox from the responder.
+        return {"action": "archive", **manifest}
+
+    # -- main loop -----------------------------------------------------
+    def run_once(self):
+        try:
+            lines = open(self.outbox).readlines()
+        except OSError:
+            return {"processed": 0, "offset": self.read_offset(), "missing_outbox": True}
+        offset = self.read_offset()
+        if offset > len(lines):  # outbox rotated/archived under us
+            self.receipt({"action": "offset-reset", "from": offset, "to": len(lines)})
+            offset = len(lines)
+            self.write_offset(offset)
+        processed = 0
+        for i in range(offset, len(lines)):
+            raw = lines[i].strip()
+            if not raw:
+                self.write_offset(i + 1); continue
+            try:
+                ev = json.loads(raw)
+                if not isinstance(ev, dict):
+                    raise ValueError("not an object")
+            except ValueError:
+                ev = {"kind": "malformed", "raw": raw[:500]}
+                self.to_indy(ev, "malformed-outbox-line")
+                self.receipt({"line": i, "kind": "malformed", "action": "indy"})
+                self.write_offset(i + 1); processed += 1; continue
+            kind = str(ev.get("kind", ""))
+            if is_capreg_down(ev):
+                result = self.respond_capreg(ev)
+            elif is_lag(ev):
+                result = self.respond_lag(ev, lines)
+            elif kind in INFO_KINDS:
+                result = {"action": "ack"}
+            elif kind.endswith(ALERT_SUFFIXES) or ev.get("alert"):
+                self.to_indy(ev, "unknown-alert")
+                result = {"action": "indy", "reason": "unknown-alert"}
+            else:
+                result = {"action": "ack", "note": "unclassified-non-alert"}
+            self.receipt({"line": i, "kind": kind, **result})
+            self.write_offset(i + 1)
+            processed += 1
+        return {"processed": processed, "offset": self.read_offset(),
+                "total_lines": len(lines)}
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--outbox", required=True)
+    p.add_argument("--state-dir", required=True)
+    p.add_argument("--indy-queue", required=True)
+    p.add_argument("--restart-cmd")
+    p.add_argument("--verify-cmd")
+    p.add_argument("--archive-dir")
+    p.add_argument("--consumer-offset", action="append", default=[],
+                   help="name=path (lines), repeatable")
+    a = p.parse_args(argv)
+    consumers = dict(kv.split("=", 1) for kv in a.consumer_offset)
+    r = Responder(a.outbox, a.state_dir, a.indy_queue, a.restart_cmd,
+                  a.verify_cmd, a.archive_dir, consumers)
+    print(json.dumps(r.run_once(), sort_keys=True))
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

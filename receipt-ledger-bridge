@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Receipt/effect log -> hash-chained ledger bridge (SOVEREIGNTY BUILD 5).
+
+Reads organelle durable logs and appends them to an append-only,
+hash-chained ledger JSONL, idempotently. No conversational session in
+the loop: cron/eventd can run `bridge.py sync` unattended; re-runs are
+no-ops for already-bridged records.
+
+Inputs
+  receipts.log  ORL1 records: magic[4] | body_len u64 LE | JSON Receipt
+                (id, seq, prev, codon, op, verdict, valence, ...)
+  effects.log   JSONL: {"key", "op": "reserve", "reserved_ms"} /
+                {"key", "op": "confirm", "receipt": {"result_digest"}}
+
+Ledger entry (one JSON object per line, canonical sorted keys):
+  {type: "organelle_receipt"|"organelle_effect", idempotency_key,
+   source, record (verbatim), prev_hash, hash}
+  hash = sha256(canonical(entry without hash)); genesis prev_hash = 0*64.
+
+Idempotency: receipt id; effect key+op (+receipt digest for confirm).
+A duplicate key with *different* record bytes is a conflict, refused.
+
+Crash/torn semantics mirror receipt_log.rs: a torn trailing receipt
+record bridges the valid prefix and reports torn_bytes; a fully-written
+record that fails parse/linkage is corruption and fails closed.
+Unmatched reserve (no confirm) is reported UNKNOWN, never dropped.
+"""
+import argparse, fcntl, hashlib, json, os, struct, sys
+
+MAGIC = b"ORL1"
+GENESIS = "0" * 64
+MAX_RECORD = 64 * 1024 * 1024
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode()
+
+def sha(b): return hashlib.sha256(b).hexdigest()
+
+class Corrupt(Exception): pass
+
+def read_receipts(path):
+    """-> (records, torn_bytes). Fail closed on mid-file corruption."""
+    with open(path, "rb") as f: data = f.read()
+    off, recs = 0, []
+    while off < len(data):
+        start = off
+        if len(data) - off < 12 or data[off:off+4] != MAGIC:
+            # Torn tail only if nothing valid can follow: trailing bytes
+            # shorter than a header, or partial magic at EOF.
+            tail = data[off:]
+            if len(tail) < 12 and MAGIC.startswith(tail[:4].rstrip(b"\x00")):
+                return recs, len(tail)
+            raise Corrupt(f"receipts @{start}: bad magic/header")
+        ln = struct.unpack("<Q", data[off+4:off+12])[0]
+        if ln > MAX_RECORD:
+            raise Corrupt(f"receipts @{start}: record len {ln} over cap")
+        if off + 12 + ln > len(data):
+            return recs, len(data) - start  # torn trailing record
+        body = data[off+12:off+12+ln]
+        try:
+            rec = json.loads(body)
+        except Exception as e:
+            raise Corrupt(f"receipts @{start}: unparseable full record: {e}")
+        for f in ("id", "seq", "prev"):
+            if f not in rec:
+                raise Corrupt(f"receipts @{start}: missing {f}")
+        recs.append(rec)
+        off += 12 + ln
+    return recs, 0
+
+def verify_receipt_chain(recs):
+    """seq monotonic from 1 (or continuing), prev links to prior id."""
+    prev_id, prev_seq = None, None
+    for r in recs:
+        if prev_seq is not None and r["seq"] != prev_seq + 1:
+            raise Corrupt(f"receipt seq gap {prev_seq} -> {r['seq']}")
+        if prev_id is not None and r["prev"] != prev_id:
+            raise Corrupt(f"receipt {r['id'][:12]} prev link broken")
+        prev_id, prev_seq = r["id"], r["seq"]
+    return prev_id
+
+def read_effects(path):
+    effs = []
+    if not path or not os.path.exists(path):
+        return effs
+    for i, line in enumerate(open(path, "rb").readlines()):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+        except Exception as ex:
+            raise Corrupt(f"effects line {i+1}: {ex}")
+        if "key" not in e or e.get("op") not in ("reserve", "confirm"):
+            raise Corrupt(f"effects line {i+1}: bad shape {e!r:.120}")
+        effs.append(e)
+    return effs
+
+def effect_key(e):
+    base = f"effect:{e['key']}:{e['op']}"
+    if e["op"] == "confirm":
+        base += ":" + (e.get("receipt") or {}).get("result_digest", "")
+    return base
+
+class Ledger:
+    def __init__(self, path):
+        self.path = path
+        self.entries, self.by_key, self.head = [], {}, GENESIS
+        if os.path.exists(path):
+            for i, line in enumerate(open(path, "rb").readlines()):
+                if not line.strip():
+                    continue
+                e = json.loads(line)
+                self._check(e, i)
+                self.entries.append(e)
+                self.by_key[e["idempotency_key"]] = e
+                self.head = e["hash"]
+    def _check(self, e, i):
+        if e.get("prev_hash") != self.head:
+            raise Corrupt(f"ledger line {i+1}: prev_hash != head")
+        body = {k: v for k, v in e.items() if k != "hash"}
+        if sha(canon(body)) != e.get("hash"):
+            raise Corrupt(f"ledger line {i+1}: hash mismatch")
+        if e["idempotency_key"] in self.by_key:
+            raise Corrupt(f"ledger line {i+1}: duplicate key")
+    def append(self, typ, key, source, record):
+        """-> True if appended, False if already present (idempotent)."""
+        if key in self.by_key:
+            if canon(self.by_key[key]["record"]) != canon(record):
+                raise Corrupt(f"conflict: {key} already bridged with "
+                              "different record bytes")
+            return False
+        e = {"type": typ, "idempotency_key": key, "source": source,
+             "record": record, "prev_hash": self.head}
+        e["hash"] = sha(canon(e))
+        line = canon(e) + b"\n"
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # Refuse if another bridge appended since load.
+            size = os.fstat(fd).st_size
+            expect = sum(len(canon(x)) + 1 for x in self.entries)
+            if size != expect:
+                raise Corrupt("ledger changed under bridge; re-run sync")
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        d = os.open(os.path.dirname(os.path.abspath(self.path)), os.O_DIRECTORY)
+        try: os.fsync(d)
+        finally: os.close(d)
+        self.entries.append(e); self.by_key[key] = e; self.head = e["hash"]
+        return True
+
+def sync(receipts_path, effects_path, ledger_path, source):
+    recs, torn = read_receipts(receipts_path)
+    head_receipt = verify_receipt_chain(recs)
+    effs = read_effects(effects_path)
+    receipt_ids = {r["id"] for r in recs}
+    led = Ledger(ledger_path)
+    # Confirm must reference a receipt we have (in log or already bridged).
+    bridged_ids = {k.split(":", 1)[1] for k in led.by_key
+                   if k.startswith("receipt:")}
+    added = skipped = 0
+    for r in recs:
+        if led.append("organelle_receipt", f"receipt:{r['id']}", source, r):
+            added += 1
+        else:
+            skipped += 1
+    unknown, orphan_confirms = [], []
+    confirmed_keys = {e["key"] for e in effs if e["op"] == "confirm"}
+    for e in effs:
+        if e["op"] == "confirm":
+            digest = (e.get("receipt") or {}).get("result_digest")
+            if digest not in receipt_ids and digest not in bridged_ids:
+                orphan_confirms.append(e["key"])
+        if led.append("organelle_effect", effect_key(e), source, e):
+            added += 1
+        else:
+            skipped += 1
+        if e["op"] == "reserve" and e["key"] not in confirmed_keys:
+            unknown.append(e["key"])
+    return {"source": source, "receipts": len(recs), "effects": len(effs),
+            "added": added, "skipped_idempotent": skipped,
+            "torn_bytes": torn, "receipt_head": head_receipt,
+            "ledger_entries": len(led.entries), "ledger_head": led.head,
+            "unknown_reserves": unknown,
+            "orphan_confirms": orphan_confirms}
+
+def verify(ledger_path):
+    led = Ledger(ledger_path)  # chain+hash+dup checked on load
+    receipts = [e for e in led.entries if e["type"] == "organelle_receipt"]
+    effects = [e for e in led.entries if e["type"] == "organelle_effect"]
+    # Receipt linkage inside ledger (per source, seq order).
+    by_source = {}
+    for e in receipts:
+        by_source.setdefault(e["source"], []).append(e["record"])
+    for src, recs in by_source.items():
+        recs.sort(key=lambda r: r["seq"])
+        verify_receipt_chain(recs)
+    ids = {e["record"]["id"] for e in receipts}
+    confirmed = {e["record"]["key"] for e in effects
+                 if e["record"]["op"] == "confirm"}
+    unknown = [e["record"]["key"] for e in effects
+               if e["record"]["op"] == "reserve"
+               and e["record"]["key"] not in confirmed]
+    orphans = [e["record"]["key"] for e in effects
+               if e["record"]["op"] == "confirm"
+               and (e["record"].get("receipt") or {}).get("result_digest")
+               not in ids]
+    return {"ok": True, "entries": len(led.entries),
+            "receipts": len(receipts), "effects": len(effects),
+            "head": led.head, "unknown_reserves": unknown,
+            "orphan_confirms": orphans}
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("sync")
+    s.add_argument("--receipts", required=True)
+    s.add_argument("--effects")
+    s.add_argument("--ledger", required=True)
+    s.add_argument("--source", default="organelle-host")
+    v = sub.add_parser("verify"); v.add_argument("--ledger", required=True)
+    a = ap.parse_args(argv)
+    try:
+        out = (sync(a.receipts, a.effects, a.ledger, a.source)
+               if a.cmd == "sync" else verify(a.ledger))
+    except Corrupt as e:
+        print(json.dumps({"ok": False, "corrupt": str(e)})); return 1
+    print(json.dumps(out, indent=1)); return 0
+
+if __name__ == "__main__":
+    sys.exit(main())

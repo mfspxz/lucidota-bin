@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Opt-in admission wrapper for the NIM connector CLI (lane16).
+
+Default OFF: with NIM_ADMISSION_DB unset this execs the connector
+unchanged (no DB touched, no charge). Set NIM_ADMISSION_DB to a shared
+SQLite path to charge every CLI invocation as one attempt against the
+cross-process admission store (regen/nim-admission/admission.py)
+BEFORE the provider is contacted:
+
+  NIM_ADMISSION_DB=/path/admission.db NIM_ADMISSION_AGENT=nim16 \
+      nim-admitted chat --model poolside/laguna-xs-2.1 --purpose ... "prompt"
+
+Env knobs (all opt-in, defaults = Zack 2026-12-24 authorization):
+  NIM_ADMISSION_DB            shared store path; unset = passthrough
+  NIM_ADMISSION_AGENT         agent id for per-agent cap (default: nim-cli)
+  NIM_ADMISSION_AGGREGATE_CAP aggregate RPM cap (default 40)
+  NIM_ADMISSION_PER_AGENT_CAP per-agent RPM cap (default 6)
+  NIM_ADMISSION_WAIT          1 = sleep retry_after_ms and retry admit
+                              (bounded by NIM_ADMISSION_WAIT_MAX_S, def 120)
+                              0/unset = denial exits 3, provider untouched
+  NIM_ADMISSION_MODULE        path to admission.py (default: sibling
+                              ../../nim-admission/admission.py)
+  NIM_CONNECTOR               connector CLI path (default: canonical
+                              ~/workspace/custom-connectors/
+                              custom.legacy-nvidia-nim/bin/nvidia-nim)
+
+Per-attempt charging: one wrapper invocation = one charged attempt.
+The connector CLI makes exactly one provider request per invocation
+(no internal retry/failover), so invocation==attempt today. If the
+connector ever grows internal retries, admission must move in-process
+(see 0016-nim-admission-wiring.patch) or each retry escapes charging.
+
+Completion: connector stdout/stderr are captured and replayed verbatim;
+HTTP status is parsed from its "error: HTTP <status>:" stderr line and
+reported to complete(), so 429/402 start the store's global cooldown.
+Retry-After is NOT exposed by the connector today, so cooldown uses
+the store default (60 s); the in-process patch extracts the header.
+
+Exit codes: connector's own code on admitted calls; 3 on admission
+denial (provider never contacted); 2 on wrapper config error.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import time
+
+DEFAULT_CONNECTOR = os.path.expanduser(
+    "~/workspace/custom-connectors/custom.legacy-nvidia-nim/bin/nvidia-nim")
+HTTP_RE = re.compile(r"error: HTTP (\d{3}):")
+
+
+def _load_admission():
+    path = os.environ.get("NIM_ADMISSION_MODULE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "..", "..", "nim-admission", "admission.py")
+    path = os.path.normpath(path)
+    spec = importlib.util.spec_from_file_location("nim_admission", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load admission module at {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod  # dataclasses resolve via sys.modules
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _int_env(name, default):
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        sys.stderr.write(f"nim-admitted: {name}={raw!r} is not an integer\n")
+        sys.exit(2)
+
+
+def main(argv):
+    connector = os.environ.get("NIM_CONNECTOR") or DEFAULT_CONNECTOR
+    db = os.environ.get("NIM_ADMISSION_DB")
+    if not db:
+        os.execv(connector, [connector] + argv)  # passthrough, unchanged
+
+    agent = os.environ.get("NIM_ADMISSION_AGENT") or "nim-cli"
+    attempt_kind = argv[0] if argv and argv[0] in ("chat", "models") else "initial"
+    # Reserve max-tokens if the caller declared it; reservation is
+    # recorded, enforcement only if a token cap is later configured.
+    tokens = 0
+    for i, a in enumerate(argv):
+        if a == "--max-tokens" and i + 1 < len(argv):
+            try:
+                tokens = int(argv[i + 1])
+            except ValueError:
+                pass
+
+    try:
+        adm_mod = _load_admission()
+    except Exception as e:  # fail closed: opted in but store unavailable
+        sys.stderr.write(f"nim-admitted: admission unavailable: {e}\n")
+        return 2
+    cfg = adm_mod.AdmissionConfig(
+        aggregate_cap=_int_env("NIM_ADMISSION_AGGREGATE_CAP", 40),
+        per_agent_cap=_int_env("NIM_ADMISSION_PER_AGENT_CAP", 6),
+    )
+    store = adm_mod.AdmissionStore(db, cfg)
+    wait = os.environ.get("NIM_ADMISSION_WAIT") == "1"
+    deadline = time.time() + _int_env("NIM_ADMISSION_WAIT_MAX_S", 120)
+    try:
+        while True:
+            try:
+                adm = store.admit(agent, tokens_reserved=tokens,
+                                  attempt_kind=attempt_kind)
+                break
+            except adm_mod.AdmissionDenied as d:
+                if not wait or time.time() + d.retry_after_ms / 1000 > deadline:
+                    sys.stderr.write(
+                        f"nim-admitted: admission denied: {d.reason} "
+                        f"(retry after {d.retry_after_ms} ms); "
+                        f"provider not contacted\n")
+                    return 3
+                time.sleep(d.retry_after_ms / 1000)
+        proc = subprocess.run([connector] + argv,
+                              capture_output=True, text=True)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        m = HTTP_RE.search(proc.stderr)
+        status = int(m.group(1)) if m else (200 if proc.returncode == 0 else None)
+        store.complete(adm.id, http_status=status)
+        return proc.returncode
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Deterministic estate-atlas / factory census generator.
+
+Replaces the static Dec 5 atlas/factory counts with a projection regenerated
+from live sources only:
+
+  * capability registry JSONL  -> rows, ladder histogram, chain linkage,
+                                  head hash, distinct ids/hashes
+  * organelles Cargo workspace -> members, crate dirs, package names,
+                                  Rust files/LOC, #[test] attribute count,
+                                  registry-path coverage / rowless crates
+  * organelle-composition      -> MCP13 / FULL36 / FULL_ONLY codon arrays
+                                  parsed from source, subset+delta+dup checks
+  * configured git repos       -> HEAD, branch, dirty-path count
+                                  (plumbing only, no network, no fetch)
+  * workspace top level        -> entry / directory counts
+
+Determinism contract: sorted keys and lists everywhere, no wall-clock
+timestamp unless --generated-at is supplied, source files bound by sha256.
+Same inputs -> byte-identical census.json and CENSUS-GENERATED.md.
+Missing sources are reported as UNKNOWN with a reason, never as zero.
+
+Usage:
+  gen.py [--workspace DIR] [--out-dir DIR] [--repo NAME=PATH ...]
+         [--generated-at ISO] [--check]
+
+--check regenerates in memory and exits 1 if the on-disk outputs differ
+(drift), 0 if identical. Default out-dir is this script's directory.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+SCHEMA = "lucidota.atlas-census/1"
+
+# Repos whose HEADs the atlas/factory census tracks. Paths are relative to
+# --workspace unless absolute. Order here is irrelevant: output is sorted.
+DEFAULT_REPOS = [
+    "organelles",
+    "wreck",
+    "capability-registry",
+    "estate-atlas",
+    "factory-1to1",
+    "dispatch-fabric",
+    "proof-ledger",
+    "indy-reads",
+    "ingest-etl",
+    "eventd",
+    "autocatalysis",
+    "exchange-rs",
+]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def unknown(reason: str) -> dict:
+    return {"status": "UNKNOWN", "reason": reason}
+
+
+# ---------------------------------------------------------------- registry
+
+def census_registry(path: str) -> dict:
+    if not os.path.isfile(path):
+        return unknown(f"registry not found: {path}")
+    rows, bad = [], []
+    with open(path, "r", encoding="utf-8") as fh:
+        for lineno, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                bad.append({"line": lineno, "error": str(exc)})
+    ladder = collections.Counter(str(r.get("ladder", "MISSING")) for r in rows)
+    breaks = [
+        i + 2  # 1-based line of the row whose prev_hash does not link
+        for i, (a, b) in enumerate(zip(rows, rows[1:]))
+        if b.get("prev_hash") != a.get("hash")
+    ]
+    path_crates = sorted({
+        p.split("/")[1]
+        for r in rows for p in r.get("paths", [])
+        if isinstance(p, str) and p.startswith("crates/") and len(p.split("/")) > 1
+    })
+    return {
+        "status": "PROVEN",
+        "path": path,
+        "sha256": sha256_file(path),
+        "rows": len(rows),
+        "unparseable_lines": bad,
+        "ladder": dict(sorted(ladder.items())),
+        "distinct_ids": len({r.get("id") for r in rows}),
+        "distinct_hashes": len({r.get("hash") for r in rows}),
+        "chain_linkage_breaks_at_rows": breaks,
+        "head_hash": rows[-1].get("hash") if rows else None,
+        "crates_named_in_paths": path_crates,
+    }
+
+
+# ------------------------------------------------------------------ crates
+
+MEMBERS_RE = re.compile(r"(?ms)^members\s*=\s*\[(.*?)\]")
+STRING_RE = re.compile(r'"([^"]+)"')
+PACKAGE_NAME_RE = re.compile(r"(?ms)^\[package\].*?^name\s*=\s*\"([^\"]+)\"")
+TEST_ATTR_RE = re.compile(r"#\[(?:tokio::)?test\b")
+
+
+def parse_workspace_members(cargo_toml_text: str) -> list[str]:
+    m = MEMBERS_RE.search(cargo_toml_text)
+    if not m:
+        return []
+    return sorted(STRING_RE.findall(m.group(1)))
+
+
+def census_crates(organelles: str, registry: dict) -> dict:
+    cargo = os.path.join(organelles, "Cargo.toml")
+    crates_dir = os.path.join(organelles, "crates")
+    if not os.path.isfile(cargo):
+        return unknown(f"workspace Cargo.toml not found: {cargo}")
+    with open(cargo, "r", encoding="utf-8") as fh:
+        members = parse_workspace_members(fh.read())
+    member_crates = sorted(
+        m.split("/", 1)[1] for m in members if m.startswith("crates/")
+    )
+    dirs = sorted(
+        d for d in os.listdir(crates_dir)
+        if os.path.isdir(os.path.join(crates_dir, d))
+    ) if os.path.isdir(crates_dir) else []
+
+    packages, rust_files, rust_loc, test_attrs = {}, 0, 0, 0
+    for d in dirs:
+        ct = os.path.join(crates_dir, d, "Cargo.toml")
+        if os.path.isfile(ct):
+            with open(ct, "r", encoding="utf-8", errors="replace") as fh:
+                m = PACKAGE_NAME_RE.search(fh.read())
+            packages[d] = m.group(1) if m else None
+        for root, subdirs, files in os.walk(os.path.join(crates_dir, d)):
+            subdirs[:] = sorted(s for s in subdirs if s != "target")
+            for f in sorted(files):
+                if f.endswith(".rs"):
+                    rust_files += 1
+                    with open(os.path.join(root, f), "r",
+                              encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                    rust_loc += text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+                    test_attrs += len(TEST_ATTR_RE.findall(text))
+
+    named = set(registry.get("crates_named_in_paths", []))
+    covered = sorted(set(member_crates) & named)
+    return {
+        "status": "PROVEN",
+        "workspace_cargo_toml": cargo,
+        "workspace_cargo_sha256": sha256_file(cargo),
+        "workspace_members": members,
+        "workspace_member_count": len(members),
+        "crate_dirs": dirs,
+        "crate_dir_count": len(dirs),
+        "members_without_dir": sorted(set(member_crates) - set(dirs)),
+        "dirs_not_members": sorted(set(dirs) - set(member_crates)),
+        "package_names": dict(sorted(packages.items())),
+        "duplicate_package_names": sorted(
+            name for name, n in collections.Counter(
+                v for v in packages.values() if v).items() if n > 1),
+        "rust_files": rust_files,
+        "rust_loc": rust_loc,
+        "test_attributes": test_attrs,
+        "registry_path_covered_member_crates": covered,
+        "registry_path_covered_count": len(covered),
+        "rowless_member_crates": sorted(set(member_crates) - named),
+        "rowless_member_crate_count": len(set(member_crates) - named),
+    }
+
+
+# ------------------------------------------------------------------ codons
+
+def parse_codon_array(text: str, const_name: str) -> list[str] | None:
+    m = re.search(
+        r"pub const " + re.escape(const_name) + r"\s*:\s*\[&str;\s*(\d+)\]\s*=\s*\[(.*?)\];",
+        text, re.S)
+    if not m:
+        return None
+    # Strip // comments so commented words never parse as codons.
+    body = re.sub(r"//[^\n]*", "", m.group(2))
+    codons = STRING_RE.findall(body)
+    declared = int(m.group(1))
+    if len(codons) != declared:
+        raise ValueError(
+            f"{const_name}: declared [{declared}] but parsed {len(codons)} codons")
+    return codons
+
+
+def census_codons(organelles: str) -> dict:
+    lib = os.path.join(
+        organelles, "crates", "organelle-composition", "src", "lib.rs")
+    if not os.path.isfile(lib):
+        return unknown(f"composition lib.rs not found: {lib}")
+    with open(lib, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        mcp13 = parse_codon_array(text, "MCP13_CODONS")
+        full = parse_codon_array(text, "FULL36_CODONS")
+        delta = parse_codon_array(text, "FULL_ONLY_CODONS")
+    except ValueError as exc:
+        return {"status": "DISPROVEN", "reason": str(exc), "path": lib}
+    if mcp13 is None or full is None or delta is None:
+        return unknown(f"codon const missing in {lib}")
+    dup = lambda xs: sorted(x for x, n in collections.Counter(xs).items() if n > 1)
+    return {
+        "status": "PROVEN",
+        "path": lib,
+        "sha256": sha256_file(lib),
+        "mcp13": mcp13, "mcp13_count": len(mcp13),
+        "full36": full, "full36_count": len(full),
+        "full_only": delta, "full_only_count": len(delta),
+        "duplicates": {"mcp13": dup(mcp13), "full36": dup(full),
+                       "full_only": dup(delta)},
+        "mcp13_subset_of_full36": set(mcp13) <= set(full),
+        "delta_equals_full_minus_mcp13": set(delta) == set(full) - set(mcp13),
+    }
+
+
+# ------------------------------------------------------------------- repos
+
+def _git(path: str, *args: str) -> str | None:
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, *args],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def census_repo(path: str) -> dict:
+    if not os.path.isdir(path):
+        return unknown(f"path not found: {path}")
+    if not os.path.exists(os.path.join(path, ".git")):
+        return unknown(f"no .git at {path}")
+    head = _git(path, "rev-parse", "HEAD")
+    if head is None:
+        return unknown(f"git rev-parse HEAD failed at {path}")
+    branch = _git(path, "branch", "--show-current")
+    porcelain = _git(path, "status", "--porcelain")
+    return {
+        "status": "PROVEN",
+        "path": path,
+        "head": head,
+        "branch": branch if branch else None,  # None = detached HEAD
+        "dirty_paths": len(porcelain.splitlines()) if porcelain else 0,
+    }
+
+
+# --------------------------------------------------------------- workspace
+
+def census_workspace(workspace: str) -> dict:
+    if not os.path.isdir(workspace):
+        return unknown(f"workspace not found: {workspace}")
+    entries = sorted(os.listdir(workspace))
+    return {
+        "status": "PROVEN",
+        "path": workspace,
+        "top_level_entries": len(entries),
+        "top_level_dirs": sum(
+            1 for e in entries if os.path.isdir(os.path.join(workspace, e))),
+    }
+
+
+# -------------------------------------------------------------------- main
+
+def build_census(workspace: str, repos: list[tuple[str, str]],
+                 generated_at: str | None) -> dict:
+    registry = census_registry(
+        os.path.join(workspace, "capability-registry", "registry.jsonl"))
+    organelles = os.path.join(workspace, "organelles")
+    census = {
+        "schema": SCHEMA,
+        "registry": registry,
+        "crates": census_crates(organelles, registry),
+        "codons": census_codons(organelles),
+        "repos": {name: census_repo(path) for name, path in sorted(repos)},
+        "workspace": census_workspace(workspace),
+    }
+    if generated_at is not None:
+        census["generated_at"] = generated_at
+    return census
+
+
+def render_markdown(c: dict) -> str:
+    reg, cr, co, ws = c["registry"], c["crates"], c["codons"], c["workspace"]
+    lines = [
+        "# Estate census (generated — do not hand-edit)",
+        "",
+        f"Schema `{c['schema']}`. Regenerate with `gen.py`; verify with "
+        "`gen.py --check`. Counts below are projections of live sources, "
+        "bound by the sha256s in `census.json`.",
+        "",
+    ]
+    if "generated_at" in c:
+        lines += [f"Generated at: {c['generated_at']}", ""]
+    lines += ["## Capability registry", ""]
+    if reg["status"] == "PROVEN":
+        lines += [
+            f"- Rows: **{reg['rows']}** (distinct ids {reg['distinct_ids']}, "
+            f"distinct hashes {reg['distinct_hashes']}, unparseable "
+            f"{len(reg['unparseable_lines'])})",
+            f"- Head hash: `{reg['head_hash']}`",
+            f"- Chain linkage breaks: {reg['chain_linkage_breaks_at_rows'] or 'none'}",
+            "- Ladder: " + ", ".join(
+                f"{k} {v}" for k, v in reg["ladder"].items()),
+        ]
+    else:
+        lines.append(f"- UNKNOWN: {reg['reason']}")
+    lines += ["", "## Organelles crates", ""]
+    if cr["status"] == "PROVEN":
+        lines += [
+            f"- Workspace members: **{cr['workspace_member_count']}**; "
+            f"crate dirs: **{cr['crate_dir_count']}**",
+            f"- Rust: {cr['rust_files']} files, {cr['rust_loc']} LOC, "
+            f"{cr['test_attributes']} test attributes",
+            f"- Registry-path-covered member crates: "
+            f"{cr['registry_path_covered_count']}; rowless: "
+            f"{cr['rowless_member_crate_count']}"
+            + (f" ({', '.join(cr['rowless_member_crates'])})"
+               if cr["rowless_member_crates"] else ""),
+            f"- Members without dir: {cr['members_without_dir'] or 'none'}; "
+            f"dirs not members: {cr['dirs_not_members'] or 'none'}; "
+            f"duplicate package names: {cr['duplicate_package_names'] or 'none'}",
+        ]
+    else:
+        lines.append(f"- UNKNOWN: {cr['reason']}")
+    lines += ["", "## Codons (organelle-composition)", ""]
+    if co["status"] == "PROVEN":
+        lines += [
+            f"- Mcp13: **{co['mcp13_count']}**; Full36: **{co['full36_count']}**; "
+            f"Full-only delta: **{co['full_only_count']}**",
+            f"- Mcp13 subset of Full36: {co['mcp13_subset_of_full36']}; "
+            f"delta == Full36 - Mcp13: {co['delta_equals_full_minus_mcp13']}; "
+            f"duplicates: {co['duplicates']}",
+            f"- Full36 codons: {', '.join(co['full36'])}",
+        ]
+    else:
+        lines.append(f"- {co['status']}: {co['reason']}")
+    lines += ["", "## Repository HEADs", "",
+              "| Repo | HEAD | Branch | Dirty paths |",
+              "|---|---|---|---|"]
+    for name in sorted(c["repos"]):
+        r = c["repos"][name]
+        if r["status"] == "PROVEN":
+            lines.append(f"| {name} | `{r['head'][:12]}` | "
+                         f"{r['branch'] or '(detached)'} | {r['dirty_paths']} |")
+        else:
+            lines.append(f"| {name} | UNKNOWN | {r['reason']} | |")
+    lines += ["", "## Workspace", ""]
+    if ws["status"] == "PROVEN":
+        lines.append(f"- Top-level entries: {ws['top_level_entries']} "
+                     f"({ws['top_level_dirs']} directories)")
+    else:
+        lines.append(f"- UNKNOWN: {ws['reason']}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--workspace", default=os.path.expanduser("~/workspace"))
+    ap.add_argument("--out-dir",
+                    default=os.path.dirname(os.path.abspath(__file__)))
+    ap.add_argument("--repo", action="append", default=[],
+                    metavar="NAME=PATH",
+                    help="extra/override repo (repeatable); PATH relative "
+                         "to workspace unless absolute")
+    ap.add_argument("--generated-at", default=None,
+                    help="optional timestamp string to embed (off by "
+                         "default for byte determinism)")
+    ap.add_argument("--check", action="store_true",
+                    help="exit 1 if on-disk outputs differ from regeneration")
+    args = ap.parse_args(argv)
+
+    workspace = os.path.abspath(os.path.expanduser(args.workspace))
+    repos = {name: os.path.join(workspace, name) for name in DEFAULT_REPOS}
+    for spec in args.repo:
+        name, _, path = spec.partition("=")
+        if not name or not path:
+            ap.error(f"--repo expects NAME=PATH, got {spec!r}")
+        repos[name] = path if os.path.isabs(path) else os.path.join(workspace, path)
+
+    census = build_census(workspace, sorted(repos.items()), args.generated_at)
+    json_text = json.dumps(census, indent=2, sort_keys=True) + "\n"
+    md_text = render_markdown(census)
+    outputs = {"census.json": json_text, "CENSUS-GENERATED.md": md_text}
+
+    if args.check:
+        drift = []
+        for name, text in outputs.items():
+            p = os.path.join(args.out_dir, name)
+            try:
+                with open(p, "r", encoding="utf-8") as fh:
+                    if fh.read() != text:
+                        drift.append(name)
+            except OSError:
+                drift.append(f"{name} (missing)")
+        if drift:
+            print(f"DRIFT: {', '.join(sorted(drift))}")
+            return 1
+        print("OK: census outputs match live sources")
+        return 0
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    for name, text in outputs.items():
+        p = os.path.join(args.out_dir, name)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        print(f"{p} sha256={sha256_bytes(text.encode())} bytes={len(text.encode())}")
+    reg, cr, co = census["registry"], census["crates"], census["codons"]
+    print(f"registry rows={reg.get('rows')} crates={cr.get('crate_dir_count')} "
+          f"members={cr.get('workspace_member_count')} "
+          f"full36={co.get('full36_count')} mcp13={co.get('mcp13_count')} "
+          f"rowless={cr.get('rowless_member_crate_count')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

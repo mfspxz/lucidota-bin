@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# rm-guard shim — preservation-gate integration point 1 (Lane H3b),
+# following the ~/workspace/bin/git git-guard precedent.
+#
+# Install: put ~/workspace/bin FIRST on PATH (same opt-in as git-guard).
+# Every `rm` in such a session becomes a DestructionRequest to the
+# preservation gate via gated_rm (canonical implementation:
+# ~/workspace/praxis-janitor/preservation-gate/gate-guard.sh). The file
+# is removed ONLY on a gate PERMIT + execute. Under current estate law
+# (2026-12-01: deletion authority revoked estate-wide; no signed class
+# policies) the gate REFUSES and the file is kept — fail-closed by
+# design, with the failed checks named.
+#
+# Honest limit (same as git-guard's): a PATH shim binds cooperative
+# callers; the real rm by absolute path (/usr/bin/rm) bypasses it —
+# deliberate, never accidental. The wall for estate code is the gate
+# itself at the call sites (integration point 2), not this tripwire.
+set -u
+
+# rm flags are accepted for CLI compatibility; removal itself is the
+# gate's `execute`, never the real rm, so flags do not change the
+# request. (`rm` with no targets is a usage error, as is real rm.)
+targets=()
+for a in "$@"; do
+  case "$a" in
+    --) ;;
+    -*) ;;
+    *) targets+=("$a") ;;
+  esac
+done
+if [ ${#targets[@]} -eq 0 ]; then
+  echo "rm-guard: no targets given" >&2
+  exit 1
+fi
+
+source "$HOME/workspace/praxis-janitor/preservation-gate/gate-guard.sh"
+gated_rm "${targets[@]}"

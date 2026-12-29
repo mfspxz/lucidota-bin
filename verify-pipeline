@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""SOVEREIGNTY BUILD 6 — verification pipeline (no Muse in the loop).
+
+Claim + receipts -> GuardWire pf `seen` -> judge_v2 semantics -> ternary
+verdict record PROVEN / DISPROVEN / UNKNOWN with evidence hashes.
+
+Semantics ported from canonical Rust, not invented here:
+- judge_v2: crates/ref-ontology-judge/src/judge.rs (lane-B core, 0007/0008)
+  derive_e ceil, exact outward interval, derived-e only endorses,
+  asserted-e compat never endorses, duplicate normalized ids Malformed,
+  included-zero Malformed, provenance independence, binding checks,
+  normalize_id confusable skeleton (lane1b Sybil regressions).
+- pf seen: crates/guardwire-graph/src/fence.rs + receipts.rs
+  ReceiptSink::seen — operation-identity digest lookup over the proof
+  ledger's publication_intent records; malformed digest -> False.
+  `seen` informs, it does not authorize: here it is a necessary leg,
+  never a sufficient one.
+
+Ternary mapping (symmetric threshold, THRESHOLD=800 permille):
+  PROVEN    lo >= 800 AND >=1 receipt AND every receipt pf-seen
+            AND every receipt bound to this claim_id
+  DISPROVEN hi <= 200 AND same receipt legs (refutation >= 800)
+  UNKNOWN   everything else: withheld, malformed, missing/unseen/
+            unbound receipts, compat mode. Malformed never proves.
+
+Deterministic: no wall clock, no randomness; identical input ->
+byte-identical verdict record (canonical JSON, sorted keys).
+Stdlib only. This is the programmatic interface an operator (or Indy,
+or WRECK promotion) calls with Muse completely absent.
+"""
+import hashlib
+import json
+import re
+import sys
+import unicodedata
+
+THRESHOLD = 800
+PIPELINE_VERSION = "verify-pipeline/1"
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# --- normalize_id port (judge.rs) + NFKC superset -------------------------
+_CONFUSABLE = {}
+for _src, _dst in [
+    ("\u0430\u03b1", "a"), ("\u0435\u03b5", "e"), ("\u043e\u03bf", "o"),
+    ("\u0440\u03c1", "p"), ("\u0441", "c"), ("\u0445\u03c7", "x"),
+    ("\u0443", "y"), ("\u0456\u0458", "i"), ("\u0455", "s"),
+    ("\u04bb", "h"), ("\u0410\u0391", "a"), ("\u0412\u0392", "b"),
+    ("\u0415\u0395", "e"), ("\u041a\u039a", "k"), ("\u041c\u039c", "m"),
+    ("\u041d\u0397", "h"), ("\u041e\u039f", "o"), ("\u0420\u03a1", "p"),
+    ("\u0421", "c"), ("\u0422\u03a4", "t"), ("\u0425\u03a7", "x"),
+    ("\u0406", "i"), ("\u0405", "s"),
+]:
+    for _c in _src:
+        _CONFUSABLE[_c] = _dst
+_DROP = set(chr(c) for c in
+            list(range(0x200B, 0x2010)) + list(range(0x202A, 0x202F)) +
+            list(range(0x2060, 0x2065)) + [0xFEFF, 0x00AD])
+
+
+def normalize_id(raw):
+    if not isinstance(raw, str):
+        return ""
+    s = unicodedata.normalize("NFKC", raw)
+    out = []
+    for ch in s:
+        if ch in _DROP or 0x0300 <= ord(ch) <= 0x036F:
+            continue
+        ch = _CONFUSABLE.get(ch, ch)
+        # Latin-1 accent fold (NFC == NFD after combining strip + NFKC)
+        if unicodedata.combining(ch):
+            continue
+        out.append(ch)
+    s = "".join(out)
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(s.casefold().split())
+
+
+def _has_dup_norm(v):
+    seen = set()
+    for x in v:
+        n = normalize_id(x)
+        if n in seen:
+            return True
+        seen.add(n)
+    return False
+
+
+def _contains_norm(v, needle):
+    n = normalize_id(needle)
+    return any(normalize_id(x) == n for x in v)
+
+
+def canon(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode()
+
+
+def sha256_hex(data):
+    if isinstance(data, (dict, list)):
+        data = canon(data)
+    elif isinstance(data, str):
+        data = data.encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+# --- GuardWire pf seen ------------------------------------------------------
+class PfFence:
+    """Publication-fence digest lookup over a proof-ledger JSONL file.
+
+    Mirrors ReceiptSink::seen: True iff a publication_intent record
+    carries this op_digest. Malformed digest -> False (never raises).
+    Unparseable ledger lines are counted, not silently trusted: they
+    set `corrupt_lines`, and the pipeline refuses PROVEN over a
+    corrupt ledger.
+    """
+
+    def __init__(self, ledger_path=None, records=None):
+        self.digests = set()
+        self.corrupt_lines = 0
+        self.ledger_sha256 = None
+        if records is not None:
+            for r in records:
+                self._ingest(r)
+        elif ledger_path is not None:
+            raw = open(ledger_path, "rb").read()
+            self.ledger_sha256 = hashlib.sha256(raw).hexdigest()
+            for line in raw.decode("utf-8", "replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    self._ingest(json.loads(line))
+                except (ValueError, AttributeError):
+                    self.corrupt_lines += 1
+
+    def _ingest(self, rec):
+        if not isinstance(rec, dict):
+            self.corrupt_lines += 1
+            return
+        if rec.get("kind") == "publication_intent":
+            d = rec.get("op_digest")
+            if isinstance(d, str) and _DIGEST_RE.match(d):
+                self.digests.add(d)
+
+    def seen(self, digest):
+        if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
+            return False
+        return digest in self.digests
+
+    def seen_many(self, digests):
+        return sorted(d for d in digests if self.seen(d))
+
+
+# --- judge_v2 port ----------------------------------------------------------
+class _Malformed(Exception):
+    pass
+
+
+class _Withheld(Exception):
+    pass
+
+
+def _provenance(entries):
+    index = {}
+    for i, e in enumerate(entries):
+        key = normalize_id(e.get("id", ""))
+        if not key:
+            raise _Malformed("provenance-empty-node-id")
+        if key in index:
+            raise _Malformed("provenance-duplicate-node")
+        index[key] = i
+    parents = []
+    for e in entries:
+        row = []
+        for p in e.get("parents", []):
+            k = normalize_id(p)
+            if k not in index:
+                raise _Malformed("provenance-unknown-parent")
+            row.append(index[k])
+        parents.append(row)
+    # cycle detect (iterative DFS colouring, as Rust)
+    colour = [0] * len(entries)
+
+    def visit(n):
+        colour[n] = 1
+        for p in parents[n]:
+            if colour[p] == 1:
+                raise _Malformed("provenance-cycle")
+            if colour[p] == 0:
+                visit(p)
+        colour[n] = 2
+
+    for i in range(len(entries)):
+        if colour[i] == 0:
+            visit(i)
+    return index, parents
+
+
+def _ancestors(parents, start):
+    seen, stack = set(), [start]
+    while stack:
+        n = stack.pop()
+        if n not in seen:
+            seen.add(n)
+            stack.extend(parents[n])
+    return seen
+
+
+def judge_v2(claim):
+    """Returns dict(verdict, reason, lo, hi, e_permille, e_source).
+    verdict in endorsed|withheld|malformed (Rust Verdict)."""
+    d = claim.get("denominator") or {}
+    c = claim.get("binding") or {}
+    mode = claim.get("e_mode", "derived")
+    try:
+        if mode not in ("derived", "asserted_compat"):
+            raise _Malformed("e-mode-unknown")
+        included = d.get("included", 0)
+        if not isinstance(included, int) or isinstance(included, bool) \
+                or included < 0:
+            raise _Malformed("denominator-included-invalid")
+        if included == 0 and not (
+                mode == "asserted_compat"
+                and d.get("asserted_e_permille") is not None
+                and not d.get("excluded_strata") and not d.get("leavers")):
+            # pinned included-zero Malformed in all modes (0007);
+            # compat counts-absent is the only carve-out and it
+            # still never endorses (below).
+            if included == 0:
+                raise _Malformed("denominator-included-zero")
+        for f in ("selection_mechanism", "gate_mechanism", "gate_id"):
+            if not normalize_id(d.get(f, "")):
+                raise _Malformed("denominator-mechanism-or-gate-id-missing")
+        for f in ("denominator_operators", "gate_operators",
+                  "denominator_sources"):
+            if not d.get(f):
+                raise _Malformed("operator-set-empty-unknown-is-not-disjoint"
+                                 if "operators" in f
+                                 else "denominator-source-missing")
+        for f in ("denominator_operators", "gate_operators",
+                  "denominator_sources", "audience"):
+            v = d.get(f) or []
+            if any(not normalize_id(x) for x in v):
+                raise _Malformed("empty-id-in-denominator-record")
+            if _has_dup_norm(v):
+                raise _Malformed("duplicate-id-in-denominator-record")
+        strata = d.get("excluded_strata") or []
+        if any(not normalize_id(s.get("name", "")) for s in strata) or \
+                _has_dup_norm([s.get("name", "") for s in strata]):
+            raise _Malformed("excluded-strata-name-empty-or-duplicate")
+        if any(not isinstance(s.get("count"), int) or s["count"] < 0
+               for s in strata):
+            raise _Malformed("excluded-strata-count-invalid")
+        if not d.get("dedup"):
+            raise _Malformed("denominator-dedup-missing")
+        if not d.get("leavers_recorded"):
+            raise _Malformed("denominator-leavers-not-recorded")
+        sat = d.get("satisfied_permille")
+        if not isinstance(sat, int) or not 0 <= sat <= 1000:
+            raise _Malformed("satisfaction-out-of-range")
+        if not (d.get("end", 0) > d.get("start", 0)) or \
+                not (c.get("window_end", 0) > c.get("window_start", 0)):
+            raise _Malformed("temporal-interval-invalid")
+        if d.get("expiry", 0) <= c.get("now", 0):
+            raise _Malformed("denominator-expired")
+
+        # witnesses (optional cross-check leg): duplicate normalized
+        # id = Sybil aliasing -> Malformed; Both enumerated.
+        witnesses = claim.get("witnesses") or []
+        if witnesses:
+            if _has_dup_norm([w.get("id", "") for w in witnesses]):
+                raise _Malformed("duplicate-witness-id-normalized")
+            if any(not normalize_id(w.get("id", "")) for w in witnesses):
+                raise _Malformed("empty-witness-id")
+
+        index, parents = _provenance(claim.get("provenance") or [])
+
+        def binding_and_independence():
+            if normalize_id(d["gate_id"]) != normalize_id(c.get("gate_id", "")):
+                raise _Withheld("denominator-judges-a-different-gate")
+            if d["start"] > c["window_start"] or d["end"] < c["window_end"]:
+                raise _Withheld(
+                    "denominator-window-does-not-cover-claim-window")
+            if any(not _contains_norm(d.get("audience") or [], a)
+                   for a in c.get("affected_audience") or []):
+                raise _Withheld("affected-audience-excluded-from-denominator")
+            if normalize_id(d["selection_mechanism"]) in (
+                    normalize_id(d["gate_mechanism"]),
+                    normalize_id(d["gate_id"])):
+                raise _Withheld("shared-gate-selection-mechanism")
+            if any(_contains_norm(d["denominator_operators"], o)
+                   for o in d["gate_operators"]):
+                raise _Withheld("operator-overlap-denominator-gate")
+            gate = index.get(normalize_id(d["gate_id"]))
+            if gate is None:
+                raise _Withheld("gate-not-in-provenance-graph")
+            for src in d["denominator_sources"]:
+                node = index.get(normalize_id(src))
+                if node is None:
+                    raise _Withheld(
+                        "denominator-source-not-in-provenance-graph")
+                if gate in _ancestors(parents, node):
+                    raise _Withheld("denominator-source-downstream-of-gate")
+
+        counts_present = included > 0 or bool(strata) or bool(d.get("leavers"))
+        if counts_present:
+            unknown = sum(s["count"] for s in strata) + d.get("leavers", 0)
+            total = included + unknown
+            if total == 0:
+                raise _Malformed("denominator-population-zero")
+            e = -((-1000 * unknown) // total)  # ceil, never understated
+            asserted = d.get("asserted_e_permille")
+            if asserted is not None:
+                ok = asserted == e if mode == "derived" \
+                    else abs(asserted - e) <= 1
+                if not ok:
+                    raise _Malformed(
+                        "asserted-e-inconsistent-with-derived-e")
+            binding_and_independence()
+            lo = (sat * included) // total
+            hi = min(1000, -((-(sat * included + 1000 * unknown)) // total))
+            if lo >= THRESHOLD:
+                return dict(verdict="endorsed", reason="interval-clears-threshold",
+                            lo=lo, hi=hi, e_permille=e, e_source="derived")
+            return dict(verdict="withheld",
+                        reason="interval-below-threshold-or-unknown",
+                        lo=lo, hi=hi, e_permille=e, e_source="derived")
+        # counts absent: compat only, NEVER endorses (asserted-e attack)
+        asserted = d.get("asserted_e_permille")
+        if mode == "asserted_compat" and isinstance(asserted, int) \
+                and 0 <= asserted <= 1000:
+            binding_and_independence()
+            return dict(verdict="withheld",
+                        reason="asserted-e-compat-not-endorsable",
+                        lo=None, hi=None, e_permille=asserted,
+                        e_source="asserted_compat")
+        raise _Malformed("denominator-counts-missing")
+    except _Malformed as m:
+        return dict(verdict="malformed", reason=str(m), lo=None, hi=None,
+                    e_permille=None, e_source=None)
+    except _Withheld as w:
+        return dict(verdict="withheld", reason=str(w), lo=None, hi=None,
+                    e_permille=None, e_source=None)
+
+
+# --- pipeline ---------------------------------------------------------------
+def verify(claim, fence=None):
+    """claim dict + PfFence -> verdict record (deterministic)."""
+    fence = fence or PfFence(records=[])
+    receipts = claim.get("receipts") or []
+    digests = [r.get("digest", "") for r in receipts
+               if isinstance(r, dict)]
+    pf = {d: fence.seen(d) for d in digests}
+    j = judge_v2(claim)
+
+    reasons = []
+    if j["verdict"] == "malformed":
+        reasons.append("malformed:" + j["reason"])
+    elif j["verdict"] == "withheld":
+        reasons.append(j["reason"])
+    if not receipts:
+        reasons.append("no-receipts")
+    if any(not _DIGEST_RE.match(d or "") for d in digests):
+        reasons.append("receipt-digest-malformed")
+    unseen = [d for d, s in pf.items() if not s]
+    if unseen:
+        reasons.append("receipt-not-in-fence")
+    # receipt binding: a receipt naming another claim is replay/
+    # substitution, not evidence for this claim (NIM critique point,
+    # adopted). Unbound receipts (no claim_id) do not count as bound.
+    claim_id = claim.get("claim_id", "")
+    unbound = [r.get("digest", "") for r in receipts
+               if not isinstance(r, dict)
+               or normalize_id(r.get("claim_id", "")) != normalize_id(claim_id)
+               or not normalize_id(claim_id)]
+    if unbound:
+        reasons.append("receipt-not-bound-to-claim")
+    if fence.corrupt_lines:
+        reasons.append("fence-ledger-corrupt-lines")
+
+    receipt_legs_ok = bool(receipts) and not unseen and not unbound \
+        and not fence.corrupt_lines \
+        and all(_DIGEST_RE.match(d or "") for d in digests)
+
+    if j["verdict"] == "endorsed" and receipt_legs_ok:
+        verdict, reason = "PROVEN", "endorsed+receipts-pf-seen+bound"
+    elif j["lo"] is not None and j["hi"] is not None \
+            and j["hi"] <= 1000 - THRESHOLD and receipt_legs_ok \
+            and j["verdict"] != "malformed":
+        verdict, reason = "DISPROVEN", "refutation-clears-threshold+receipts-pf-seen+bound"
+    else:
+        verdict = "UNKNOWN"
+        reason = ";".join(reasons) or j["reason"]
+
+    witnesses = claim.get("witnesses") or []
+    record = {
+        "pipeline": PIPELINE_VERSION,
+        "claim_id": claim_id,
+        "verdict": verdict,
+        "reason": reason,
+        "judge": j,
+        "interval_permille": [j["lo"], j["hi"]]
+        if j["lo"] is not None else None,
+        "pf_seen": pf,
+        "contradictory": sorted(normalize_id(w.get("id", ""))
+                                 for w in witnesses
+                                 if w.get("state") == "both"),
+        "missing": sorted(normalize_id(w.get("id", ""))
+                           for w in witnesses
+                           if w.get("state") == "neither"),
+        "evidence_hashes": {
+            "claim": sha256_hex({k: claim.get(k) for k in
+                                 ("claim_id", "statement")}),
+            "receipts": sha256_hex(receipts),
+            "denominator": sha256_hex(claim.get("denominator") or {}),
+            "binding": sha256_hex(claim.get("binding") or {}),
+            "provenance": sha256_hex(claim.get("provenance") or []),
+            "fence_ledger": fence.ledger_sha256,
+        },
+    }
+    record["record_hash"] = sha256_hex(record)
+    return record
+
+
+def main(argv):
+    """CLI: verify_pipeline.py CLAIM.json [--ledger PL.jsonl]
+    Prints canonical verdict record JSON. Exit 0 PROVEN, 1 DISPROVEN,
+    2 UNKNOWN, 3 usage/IO error. No network, no model, no Muse."""
+    args, ledger, i = [], None, 1
+    while i < len(argv):
+        if argv[i] == "--ledger" and i + 1 < len(argv):
+            ledger = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--"):
+            i += 1
+        else:
+            args.append(argv[i])
+            i += 1
+    if len(args) != 1:
+        print("usage: verify_pipeline.py CLAIM.json [--ledger PL.jsonl]",
+              file=sys.stderr)
+        return 3
+    try:
+        claim = json.load(open(args[0]))
+        fence = PfFence(ledger_path=ledger) if ledger else PfFence(records=[])
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 3
+    rec = verify(claim, fence)
+    print(canon(rec).decode())
+    return {"PROVEN": 0, "DISPROVEN": 1, "UNKNOWN": 2}[rec["verdict"]]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""SOVEREIGNTY BUILD 3 — patch queue consumer.
+
+Deterministic machinery replacing the conversational patch-apply loop:
+a queue directory of patches + manifests is consumed by this program,
+not by a model reading, deciding, copying and reconciling by hand.
+
+Queue layout:
+    queue/
+      incoming/<name>.patch
+      incoming/<name>.json     manifest (see below)
+      done/                    committed patch+manifest+receipt
+      quarantine/              rejected patch+manifest+receipt
+      receipts.jsonl           hash-chained receipt ledger (append-only)
+      .consumer.lock           flock: one consumer, ever
+
+Manifest:
+    {"name": str, "base_sha": str|null, "packages": [str],
+     "commit_msg": str, "evidence": [{"id": str, "digest": sha256hex}],
+     "test_cmd": [str]|null}     # default: cargo test -j1 --offline -p ...
+
+Pipeline per patch (WRECK separation preserved):
+    decide()          gate: manifest valid, evidence digests present,
+                      base_sha == HEAD (drift = reject), tree clean,
+                      patch not already applied (reverse-check).
+                      Decision WITHOUT merging, like wreck-governor.
+    apply-check       git apply --check
+    apply             git apply
+    test              cargo test named packages (or manifest test_cmd)
+    green  -> commit  -> complete_merge(commit_sha) seals receipt
+    red    -> restore tree (unstage + checkout HEAD tracked paths +
+              clean new paths + Cargo.lock; build1c), quarantine
+    any failure -> quarantine with receipt; tree left clean at base.
+
+WRECK gate: wreck-governor is a Rust library (decide/complete_merge in
+wreck-governor/src/lib.rs); no CLI bin exists to call. WreckGate is the
+interface; LocalGate implements the same separation locally and records
+decide/complete_merge events in the receipt. If WRECK_CLI env names an
+executable, CliGate shells `decide`/`complete-merge` JSON in/out and
+falls back to quarantine (never silent local approval) on CLI failure.
+
+Receipts: every terminal outcome appends one JSON line, hash-chained
+(prev_hash), fsynced. Receipt binds patch sha256, base, decision,
+test exit, commit sha or quarantine reason.
+
+Crash safety: consumer lock via flock; a patch is moved out of
+incoming/ only after its receipt is fsynced; re-running after a crash
+re-decides from scratch (already-applied detection makes commit
+idempotent-ish: reverse-check hit = quarantine "already-applied",
+operator reconciles from receipt ledger).
+
+No model in this path. Inference may author patches upstream; this
+consumer only decides/applies/tests/commits deterministically.
+"""
+import argparse, fcntl, hashlib, json, os, shutil, subprocess, sys, time
+
+def sha256(b): return hashlib.sha256(b).hexdigest()
+def now(): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def run(cmd, cwd, timeout=1800):
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    return p.returncode, p.stdout, p.stderr
+
+class GateReject(Exception): pass
+
+class LocalGate:
+    """decide/complete_merge separation, local implementation."""
+    name = "local"
+    def decide(self, manifest, ctx):
+        if not manifest.get("evidence"):
+            raise GateReject("evidence-missing: manifest carries no evidence digests")
+        for e in manifest["evidence"]:
+            d = e.get("digest", "")
+            if len(d) != 64 or any(c not in "0123456789abcdef" for c in d):
+                raise GateReject(f"evidence-digest-invalid: {e.get('id')}")
+        if manifest.get("base_sha") and manifest["base_sha"] != ctx["head"]:
+            raise GateReject(f"base-drift: manifest {manifest['base_sha'][:12]} != HEAD {ctx['head'][:12]}")
+        if ctx["dirty"]:
+            raise GateReject("tree-dirty: refusing to apply onto uncommitted work")
+        if ctx["already_applied"]:
+            raise GateReject("already-applied: reverse-check succeeds")
+        return {"verdict": "accept-pending", "gate": self.name, "ts": now()}
+    def complete_merge(self, draft, commit_sha):
+        return {**draft, "verdict": "sealed", "merge_sha": commit_sha, "sealed_ts": now()}
+
+class CliGate:
+    """Real WRECK CLI if one becomes callable: JSON stdin/stdout."""
+    name = "wreck-cli"
+    def __init__(self, exe): self.exe = exe
+    def _call(self, verb, payload):
+        p = subprocess.run([self.exe, verb], input=json.dumps(payload),
+                           capture_output=True, text=True, timeout=120)
+        if p.returncode != 0:
+            raise GateReject(f"wreck-cli {verb} exit {p.returncode}: {p.stderr.strip()[:200]}")
+        out = json.loads(p.stdout)
+        if out.get("verdict") in ("reject", "rejected"):
+            raise GateReject(f"wreck-cli reject: {out.get('reason')}")
+        return out
+    def decide(self, manifest, ctx):
+        return self._call("decide", {"manifest": manifest, "ctx": ctx})
+    def complete_merge(self, draft, commit_sha):
+        return self._call("complete-merge", {"draft": draft, "merge_sha": commit_sha})
+
+class Consumer:
+    def __init__(self, queue, repo, gate=None, cargo_target=None):
+        self.queue, self.repo = os.path.abspath(queue), os.path.abspath(repo)
+        self.gate = gate or (CliGate(os.environ["WRECK_CLI"]) if os.environ.get("WRECK_CLI") else LocalGate())
+        self.cargo_target = cargo_target
+        for d in ("incoming", "done", "quarantine"):
+            os.makedirs(os.path.join(queue, d), exist_ok=True)
+        self.ledger = os.path.join(queue, "receipts.jsonl")
+
+    def head(self):
+        return run(["git", "rev-parse", "HEAD"], self.repo)[1].strip()
+    def dirty(self):
+        return bool(run(["git", "status", "--porcelain"], self.repo)[1].strip())
+
+    def receipt(self, rec):
+        prev = "0" * 64
+        if os.path.exists(self.ledger):
+            lines = [l for l in open(self.ledger) if l.strip()]
+            if lines: prev = json.loads(lines[-1])["hash"]
+        rec = {**rec, "prev_hash": prev, "ts": now()}
+        rec["hash"] = sha256(json.dumps(rec, sort_keys=True).encode())
+        with open(self.ledger, "a") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n"); f.flush(); os.fsync(f.fileno())
+        return rec
+
+    def touched_paths(self, patch):
+        rc, out, _ = run(["git", "apply", "--numstat", patch], self.repo)
+        return [l.split("\t")[-1] for l in out.strip().splitlines() if l.strip()] if rc == 0 else []
+
+    def restore(self, paths):
+        # Restore only what the patch touched; never a blanket reset.
+        # Bug fixed (build1c): `git checkout -- <paths>` fails atomically
+        # when any pathspec is a new file absent from the index, so the
+        # modified tracked files in the same call were never restored
+        # (clean removed the new files, masking the failure). Split by
+        # HEAD-tracked vs not, unstage first (commit-failed path leaves
+        # everything staged, where clean cannot remove new files), and
+        # always include Cargo.lock: cargo test rewrites it even when
+        # the patch itself does not touch it. A Cargo.lock present at
+        # restore time is tracked or was created during this process —
+        # the tree-dirty gate rejected any pre-existing untracked one.
+        expanded = []
+        for p in paths:
+            if " => " in p:  # numstat rename: "old => new" / "d/{old => new}/f"
+                if "{" in p and "}" in p:
+                    pre, rest = p.split("{", 1)
+                    mid, post = rest.split("}", 1)
+                    old, new = mid.split(" => ")
+                    expanded += [pre + old + post, pre + new + post]
+                else:
+                    expanded += p.split(" => ")
+            else:
+                expanded.append(p)
+        paths = list(dict.fromkeys(expanded + ["Cargo.lock"]))
+        # Per-path unstage: one batched call fails atomically if any
+        # pathspec (e.g. absent Cargo.lock) matches nothing — the same
+        # failure class as the original bug, caught by the staged test.
+        for p in paths:
+            run(["git", "restore", "--staged", "--", p], self.repo)
+        tracked = [p for p in paths
+                   if run(["git", "cat-file", "-e", f"HEAD:{p}"], self.repo)[0] == 0]
+        untracked = [p for p in paths if p not in tracked
+                     and os.path.lexists(os.path.join(self.repo, p))]
+        if tracked:
+            run(["git", "checkout", "HEAD", "--"] + tracked, self.repo)
+        if untracked:
+            run(["git", "clean", "-fd", "--"] + untracked, self.repo)
+
+    def process_one(self, name):
+        patch = os.path.join(self.queue, "incoming", name + ".patch")
+        man_p = os.path.join(self.queue, "incoming", name + ".json")
+        patch_sha = sha256(open(patch, "rb").read())
+        base = self.head()
+        rec = {"name": name, "patch_sha256": patch_sha, "base_sha": base, "gate": self.gate.name}
+        try:
+            manifest = json.load(open(man_p))
+            rec["manifest"] = {k: manifest.get(k) for k in ("packages", "commit_msg")}
+            rc, _, _ = run(["git", "apply", "--reverse", "--check", patch], self.repo)
+            ctx = {"head": base, "dirty": self.dirty(), "already_applied": rc == 0}
+            draft = self.gate.decide(manifest, ctx)          # decide WITHOUT merging
+            rec["decision"] = draft
+            rc, _, err = run(["git", "apply", "--check", patch], self.repo)
+            if rc != 0: raise GateReject(f"apply-check-failed: {err.strip()[:300]}")
+            paths = self.touched_paths(patch)
+            rc, _, err = run(["git", "apply", patch], self.repo)
+            if rc != 0:
+                self.restore(paths); raise GateReject(f"apply-failed: {err.strip()[:300]}")
+            cmd = manifest.get("test_cmd") or self.cargo_cmd(manifest.get("packages") or [])
+            env = dict(os.environ)
+            if self.cargo_target: env["CARGO_TARGET_DIR"] = self.cargo_target
+            env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env.get("PATH", "")
+            p = subprocess.run(cmd, cwd=self.repo, capture_output=True, text=True,
+                               timeout=3600, env=env)
+            rec["test_cmd"], rec["test_exit"] = cmd, p.returncode
+            rec["test_tail"] = (p.stdout + p.stderr)[-2000:]
+            if p.returncode != 0:
+                self.restore(paths)
+                raise GateReject(f"tests-red: exit {p.returncode}")
+            run(["git", "add", "-A"], self.repo)
+            rc, _, err = run(["git", "-c", "user.name=patch-queue",
+                              "-c", "user.email=patch-queue@lucidota.invalid",
+                              "commit", "-m", manifest.get("commit_msg") or name], self.repo)
+            if rc != 0:
+                self.restore(paths); raise GateReject(f"commit-failed: {err.strip()[:300]}")
+            commit = self.head()
+            rec["decision"] = self.gate.complete_merge(draft, commit)  # seal AFTER merge
+            rec.update(outcome="committed", commit_sha=commit)
+            dest = "done"
+        except Exception as e:  # GateReject or unexpected: quarantine, tree clean
+            rec.update(outcome="quarantined", reason=str(e)[:500])
+            if self.dirty(): self.restore(self.touched_paths(patch))
+            dest = "quarantine"
+        rec = self.receipt(rec)                              # receipt before move
+        for ext in (".patch", ".json"):
+            src = os.path.join(self.queue, "incoming", name + ext)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(self.queue, dest, name + ext))
+        with open(os.path.join(self.queue, dest, name + ".receipt.json"), "w") as f:
+            json.dump(rec, f, indent=1, sort_keys=True)
+        return rec
+
+    def cargo_cmd(self, packages):
+        cmd = ["cargo", "test", "-j1", "--offline"]
+        for p in packages: cmd += ["-p", p]
+        return cmd
+
+    def run_once(self):
+        lock = open(os.path.join(self.queue, ".consumer.lock"), "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"skipped": "another consumer holds the lock", "processed": []}
+        names = sorted(f[:-6] for f in os.listdir(os.path.join(self.queue, "incoming"))
+                       if f.endswith(".patch"))
+        return {"processed": [self.process_one(n) for n in names]}
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--queue", required=True); ap.add_argument("--repo", required=True)
+    ap.add_argument("--cargo-target")
+    a = ap.parse_args()
+    out = Consumer(a.queue, a.repo, cargo_target=a.cargo_target).run_once()
+    for r in out["processed"]:
+        print(r["name"], r["outcome"], r.get("commit_sha", r.get("reason", ""))[:80])
+    if out.get("skipped"): print("SKIPPED", out["skipped"])
+    return 0
+
+if __name__ == "__main__":
+    sys.exit(main())
